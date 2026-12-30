@@ -96,7 +96,7 @@ docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 | `CHECK FAILED - DNS lookup failed` | The plug is online but couldn't look up the name: a DNS fault |
 | `CHECK FAILED - DNS OK, but no ping reply` | The name resolved but nothing answered: not a DNS fault |
 | `DEVICE OFFLINE` | The plug lost contact with the MQTT broker |
-| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself loses power. If the plug reports more than once while the server is down, only the latest report is kept |
+| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself restarts or loses power. If the plug reports more than once while the server is down, only the latest report is kept |
 | `POWER OFF` / `ROUTER RESTARTED` | The router was power-cycled |
 | `RESTART REQUESTED` | Someone used the dashboard button |
 
@@ -218,7 +218,7 @@ The rules use all three Tasmota rule slots, `RuleTimer1` to `RuleTimer4`, and `V
 
 Tasmota's clock starts again from 0 after 49.7 days of continuous running. Versions that support expressions in rules (on by default in recent releases) can't set a countdown past that point, so it would end early and restart the router even though nothing is wrong. Restarting the plug first avoids this.
 
-Only the plug's own computer restarts. The router stays on, checks resume after a minute, and the log shows `DEVICE OFFLINE` and `DEVICE ONLINE` a few seconds apart.
+Only the plug's own computer restarts. The router stays on, checks resume after a minute, and the log shows `DEVICE OFFLINE` and `DEVICE ONLINE` a few seconds apart. The 15-minute start-up countdown applies until a check succeeds, so if the internet happens to be down at that moment, the router may be restarted sooner than usual.
 
 If the plug has already been running for more than 29 days when you click **Initialize Rules**, enter `Restart 1` in its console once. Otherwise one unnecessary router restart can still happen when the clock wraps. `Status 11` shows the uptime.
 
