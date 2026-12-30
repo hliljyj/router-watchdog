@@ -1,69 +1,41 @@
 #!/usr/bin/env python3
 """
-Router Watchdog - Seed Rule
+Router Watchdog - Seed Rules
 
-Programs the watchdog rule into the Tasmota device.
-Run this once during initial setup.
+Programs the watchdog rules into the Tasmota device and arms it.
+Run this during initial setup, and again whenever the rules change.
 """
 
 import sys
-import time
-from config import load_config, mqtt_publish_and_wait
+from config import (
+    DeviceError, build_rules, load_config, send_commands,
+    set_rule_enabled, set_rule_text, set_timer,
+)
 
-config = load_config()
 
-def seed_rule() -> bool:
-    """Program Rule1 and Rule2 into the Tasmota device."""
+def seed_rules(config: dict) -> None:
+    """Program and arm the rules. Raises DeviceError if any step isn't confirmed."""
     timer = config["timer_seconds"]
-    boot_timer = timer
-    fallback_timer = timer * 2
+    rules = build_rules(timer)
 
-    rule1 = (
-        f"ON System#Boot DO RuleTimer1 {boot_timer} ENDON "
-        f"ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 {fallback_timer} ENDON"
-    )
-    rule2 = f"ON Ping#google.com#Success>0 DO RuleTimer1 {timer} ENDON"
+    # Long countdown first, so the router isn't cut while rules are changing
+    commands = [set_timer(1, timer * 2)]
+    for name in ("Rule2", "Rule3"):
+        commands += [set_rule_text(name, rules[name]), set_rule_enabled(name, True)]
+    # Start checking now rather than waiting for the plug to reboot
+    commands.append(set_timer(2, 10))
+    # Rule1 goes last: don't arm the switch until the checks that reset it are running
+    commands += [set_rule_text("Rule1", rules["Rule1"]), set_rule_enabled("Rule1", True)]
 
-    def publish(client, device_topic):
-        # Set Rule1 (dead man's switch)
-        client.publish(f"cmnd/{device_topic}/Rule1", rule1, qos=0)
-        time.sleep(0.5)
-        client.publish(f"cmnd/{device_topic}/Rule1", "1", qos=0)
-        # Set Rule2 (DNS ping resets timer)
-        time.sleep(0.5)
-        client.publish(f"cmnd/{device_topic}/Rule2", rule2, qos=0)
-        time.sleep(0.5)
-        client.publish(f"cmnd/{device_topic}/Rule2", "1", qos=0)
-        # Start timer
-        time.sleep(0.5)
-        client.publish(f"cmnd/{device_topic}/RuleTimer1", str(fallback_timer), qos=0)
-
-    result = mqtt_publish_and_wait(
-        config=config,
-        client_id=f"router-wd-seed-{int(time.time())}",
-        publish_fn=publish,
-        timeout=10.0,
-    )
-
-    if result["error"]:
-        print(f"Error: {result['error']}", file=sys.stderr)
-
-    for ack in result["acks"]:
-        print(f"  {ack['topic']}: {ack['payload']}")
-
-    return result["success"]
+    send_commands(config, commands)
 
 
 if __name__ == "__main__":
-    print(f"Seeding watchdog rule to {config['device_topic']}...")
-    print(f"Broker: {config['broker']}")
-    print()
-
-    success = seed_rule()
-
-    if success:
-        print("\nRule seeded successfully")
-        sys.exit(0)
-    else:
-        print("\nFailed to seed rule", file=sys.stderr)
+    config = load_config()
+    print(f"Seeding watchdog rules to {config['device_topic']}...")
+    try:
+        seed_rules(config)
+    except DeviceError as e:
+        print(f"Failed to seed rules: {e}", file=sys.stderr)
         sys.exit(1)
+    print("All 3 rules saved and confirmed. The watchdog is armed.")
