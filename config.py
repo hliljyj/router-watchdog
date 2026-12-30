@@ -3,12 +3,18 @@
 Shared configuration and MQTT utilities for router watchdog.
 """
 
+import json
 import os
+import queue
 import sys
 import ssl
 import time
 import threading
 import paho.mqtt.client as mqtt
+
+# The host the plug pings, and how often it does so on its own
+PING_HOST = "google.com"
+CHECK_SECONDS = 300
 
 # Required environment variables
 REQUIRED_VARS = ["BROKER", "USERNAME", "PASSWORD", "DEVICE_TOPIC"]
@@ -22,6 +28,8 @@ def load_config():
         print("Set them in .env file or export them before running.", file=sys.stderr)
         sys.exit(1)
 
+    log_file = os.environ.get("LOG_FILE", "/var/log/router-watchdog.log")
+
     return {
         "broker": os.environ["BROKER"],
         "port": int(os.environ.get("BROKERPORT", "8883")),
@@ -29,7 +37,8 @@ def load_config():
         "password": os.environ["PASSWORD"],
         "device_topic": os.environ["DEVICE_TOPIC"],
         "timer_seconds": int(os.environ.get("TIMER_SECONDS", "1920")),
-        "log_file": os.environ.get("LOG_FILE", "/var/log/router-watchdog.log"),
+        "log_file": log_file,
+        "failures_file": os.path.join(os.path.dirname(log_file), "failed-checks.log"),
     }
 
 
@@ -41,48 +50,157 @@ def create_mqtt_client(client_id: str, config: dict) -> mqtt.Client:
     return client
 
 
-def mqtt_publish_and_wait(config: dict, client_id: str, publish_fn, timeout: float = 5.0) -> dict:
+class DeviceError(Exception):
+    """The plug could not be reached, or did not confirm a command."""
+
+
+def build_rules(timer: int) -> dict:
+    """The three rules that make up the watchdog. They run entirely on the plug.
+
+    System#Init is used rather than System#Boot because System#Boot only fires
+    once MQTT is connected, so it would not arm the plug during an outage.
     """
-    Connect to MQTT, execute publish function, wait for ack, disconnect.
+    return {
+        # Dead man's switch: power-cycle the router if the countdown runs out
+        "Rule1": (
+            f"ON System#Init DO RuleTimer1 {timer} ENDON "
+            f"ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 {timer * 2} ENDON"
+        ),
+        # A successful ping resets the countdown
+        "Rule2": f"ON Ping#{PING_HOST}#Success>0 DO RuleTimer1 {timer} ENDON",
+        # Ping regularly, count failures, and report the count on reconnecting
+        "Rule3": (
+            "ON System#Init DO RuleTimer2 60 ENDON "
+            f"ON Rules#Timer=2 DO Backlog RuleTimer2 {CHECK_SECONDS}; Ping4 {PING_HOST} ENDON "
+            f"ON Ping#{PING_HOST}#Success==0 DO Add1 1 ENDON "
+            "ON Mqtt#Connected DO Backlog Publish stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON"
+        ),
+    }
+
+
+def rule_enabled(data: dict, name: str) -> bool | None:
+    """Read a rule's on/off state from a Tasmota reply, or None if absent."""
+    info = data.get(name)
+    if isinstance(info, dict):  # current firmware
+        info = info.get("State")
+    return info == "ON" if info in ("ON", "OFF") else None
+
+
+def rule_text(data: dict, name: str) -> str | None:
+    """Read a rule's text from a Tasmota reply, with whitespace normalised."""
+    info = data.get(name)
+    text = info.get("Rules") if isinstance(info, dict) else data.get("Rules")
+    return " ".join(text.split()) if isinstance(text, str) else None
+
+
+def parse_ping(payload: str) -> dict | None:
+    """Parse a ping result into {'ok', 'ip', 'reason'}, or None if it isn't one."""
+    try:
+        info = json.loads(payload)["Ping"][PING_HOST]
+        ok = bool(info["Reachable"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    ip = info.get("IP") or ""
+    if ok:
+        reason = "OK"
+    elif not ip:  # Tasmota reports an empty IP when the name didn't resolve
+        reason = f"DNS lookup failed for {PING_HOST}"
+    else:
+        reason = f"DNS OK, but no ping reply from {PING_HOST} ({ip})"
+    return {"ok": ok, "ip": ip, "reason": reason}
+
+
+def send_commands(config: dict, commands: list, timeout: float = 5.0) -> list:
+    """
+    Send commands to the plug one at a time, waiting for each to be confirmed.
 
     Args:
         config: Configuration dict
-        client_id: MQTT client ID
-        publish_fn: Function that takes (client, device_topic) and publishes messages
-        timeout: How long to wait for acknowledgment
+        commands: List of (command, payload, check). check(topic, payload) returns
+            something other than None once the reply it wants arrives.
+        timeout: How long to wait for each reply
 
     Returns:
-        dict with 'success', 'acks', and 'error' keys
+        The value returned by each check. Raises DeviceError on any failure.
     """
-    result = {"success": False, "acks": [], "error": None}
-    got_ack = threading.Event()
-    device_topic = config["device_topic"]
+    topic = config["device_topic"]
+    ready = queue.Queue()
+    messages = queue.Queue()
 
     def on_connect(client, userdata, flags, rc, properties=None):
         if rc == 0:
-            client.subscribe(f"stat/{device_topic}/#")
-            publish_fn(client, device_topic)
+            client.subscribe([(f"stat/{topic}/#", 0), (f"tele/{topic}/RESULT", 0)])
         else:
-            result["error"] = f"Connection failed with code {rc}"
+            ready.put(f"Connection failed with code {rc}")
 
-    def on_message(client, userdata, msg):
-        if msg.topic.startswith(f"stat/{device_topic}/"):
-            payload = msg.payload.decode("utf-8", errors="ignore")
-            result["acks"].append({"topic": msg.topic, "payload": payload})
-            result["success"] = True
-            got_ack.set()
-
-    client = create_mqtt_client(client_id, config)
+    client = create_mqtt_client(f"router-wd-cmd-{time.time_ns()}", config)
     client.on_connect = on_connect
-    client.on_message = on_message
+    client.on_subscribe = lambda *args: ready.put(None)
+    client.on_message = lambda c, u, msg: messages.put(
+        (msg.topic, msg.payload.decode("utf-8", errors="ignore"))
+    )
 
+    results = []
     try:
         client.connect(config["broker"], config["port"], keepalive=30)
         client.loop_start()
-        got_ack.wait(timeout=timeout)
-        client.loop_stop()
-        client.disconnect()
-    except Exception as e:
-        result["error"] = str(e)
+        error = ready.get(timeout=10)
+        if error:
+            raise DeviceError(error)
 
-    return result
+        for command, payload, check in commands:
+            client.publish(f"cmnd/{topic}/{command}", payload, qos=0)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    message = messages.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    raise DeviceError(f"The plug did not confirm {command}") from None
+                value = check(*message)
+                if value is not None:
+                    results.append(value)
+                    break
+    except queue.Empty:
+        raise DeviceError("Timed out connecting to the MQTT broker") from None
+    except (OSError, ValueError) as e:
+        raise DeviceError(f"MQTT error: {e}") from e
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+    return results
+
+
+def json_reply(test):
+    """Build a check that returns the JSON reply once test(data) is true."""
+    def check(topic, payload):
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) and test(data) else None
+    return check
+
+
+def set_timer(number: int, seconds: int) -> tuple:
+    """Command that sets a rule timer and confirms the plug took the value."""
+    def test(data):
+        value = data.get(f"T{number}")
+        return isinstance(value, int) and seconds - 5 <= value <= seconds
+    return (f"RuleTimer{number}", str(seconds), json_reply(test))
+
+
+def set_rule_enabled(name: str, enabled: bool) -> tuple:
+    """Command that turns a rule on or off and confirms it."""
+    return (name, "1" if enabled else "0",
+            json_reply(lambda data: rule_enabled(data, name) is enabled))
+
+
+def set_rule_text(name: str, text: str) -> tuple:
+    """Command that stores a rule and confirms the text was saved as sent."""
+    return (name, text, json_reply(lambda data: rule_text(data, name) == " ".join(text.split())))
+
+
+def get_rule(name: str) -> tuple:
+    """Command that reads a rule back."""
+    return (name, "", json_reply(lambda data: rule_enabled(data, name) is not None))

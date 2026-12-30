@@ -8,56 +8,32 @@ Some routers (like BT Hubs) occasionally lose their DNS connection, causing your
 
 ## The Solution
 
-This service implements a **dead man's switch** using a Tasmota smart plug:
+A Tasmota smart plug powers the router and acts as a **dead man's switch**. The plug does everything needed to recover on its own:
 
-1. A Tasmota smart plug controls power to your router
-2. The plug runs a countdown timer (RuleTimer)
-3. A cron job on an external server resets the timer via MQTT every 15 minutes
-4. If the plug can't receive resets (because your home internet is down), the timer expires and power-cycles your router
-5. Router reboots → internet restored → cron reconnects → timer resets
+1. A countdown (32 minutes by default) runs on the plug
+2. Every 5 minutes the plug pings `google.com`, which also tests DNS
+3. A successful ping resets the countdown
+4. If no ping succeeds before it runs out, the plug cuts power for 30 seconds, then turns it back on
 
-The key insight: the **timer runs locally on the smart plug**. It doesn't need internet to count down or trigger a restart.
+A small service on an external server logs failed checks and restarts, and provides a dashboard. If that server or the MQTT broker goes down, the plug carries on as normal.
 
 ```
-                    INTERNET
-    ┌──────────────────────────────────────────────┐
-    │                                              │
-    │   ┌─────────────┐       ┌─────────────┐     │
-    │   │ VPS Server  │       │ MQTT Broker │     │
-    │   │             │──────▶│  (HiveMQ)   │     │
-    │   │ sends reset │       │             │     │
-    │   │ every 15min │       └──────┬──────┘     │
-    │   └─────────────┘              │            │
-    │                                │            │
-    └────────────────────────────────│────────────┘
-                                     │
-                                     │ only works when
-                                     │ router has internet
-                                     ▼
-    ┌────────────────────────────────────────────────────┐
-    │                    HOME NETWORK                    │
-    │                                                    │
-    │   ┌─────────────┐          ┌─────────────┐        │
-    │   │  BT Hub     │          │ Tasmota     │        │
-    │   │  (router)   │◀─────────│ Smart Plug  │        │
-    │   │             │  power   │             │        │
-    │   └─────────────┘          │ local timer │        │
-    │                            │ counts down │        │
-    │                            └─────────────┘        │
-    └────────────────────────────────────────────────────┘
+   HOME NETWORK                                 INTERNET
 
-Normal operation:
-  1. VPS sends "reset timer" command to MQTT broker every 15 min
-  2. Smart plug receives it via router → resets its local timer
-  3. Timer never expires, router stays on
-
-When router loses internet:
-  1. Smart plug goes offline (can't reach MQTT broker)
-  2. VPS keeps sending resets, but plug can't receive them
-  3. Local timer on plug keeps counting down (no internet needed)
-  4. Timer expires → plug turns OFF power → waits 30s → turns ON
-  5. Router reboots → internet restored → plug reconnects → timer resets
+   ┌──────────────┐   ping every 5 min   ┌──────────────┐
+   │ Tasmota plug │──────(via router)───▶│  google.com  │
+   │              │                      └──────────────┘
+   │  countdown   │   check results      ┌──────────────┐     ┌───────────────┐
+   │  runs here   │◀────(via router)────▶│ MQTT broker  │◀───▶│ VPS: log and  │
+   └──────┬───────┘   dashboard actions  └──────────────┘     │ dashboard     │
+          │ power                                             └───────────────┘
+          ▼
+   ┌──────────────┐
+   │    Router    │
+   └──────────────┘
 ```
+
+**Limits:** during a long ISP outage the router is restarted about every 64 minutes, because the plug can't tell that apart from a router fault. For DNS faults to be detected, the plug must use the router as its DNS server (the default with DHCP).
 
 ## Quick Start (Docker)
 
@@ -78,43 +54,66 @@ DEVICE_TOPIC=tasmota_XXXXXX
 TIMER_SECONDS=1920
 ```
 
-### 2. Seed the Rule (Once)
+### 2. Start
 
 ```bash
-docker compose run --rm router-watchdog python3 seed_rule.py
+docker compose up -d --build
 ```
 
-### 3. Start
+### 3. Program the Plug
+
+Open the dashboard on port 5000 and click **Initialize Rules**, or run:
 
 ```bash
-docker compose up -d
+docker compose exec router-watchdog python3 seed_rule.py
 ```
 
-The container runs:
-- **Cron job** every 15 minutes to reset the timer
-- **Monitor** to log power events and restarts
+Do this once, and again whenever an update changes the rules or you change `TIMER_SECONDS`.
 
-### 4. View Logs
+> **Upgrading from a version that used cron:** do this straight after deploying. The server no longer sends pings, so until the new rules are on the plug nothing resets its countdown and it will restart the router.
+
+> **Security:** the dashboard has no login. Don't expose port 5000 to the internet without something in front of it that restricts access.
+
+## Dashboard
+
+| Button | What it does |
+|--------|--------------|
+| Initialize Rules | Programs the plug, confirms each rule was saved, and arms it |
+| Check Now | Runs one check and shows the result |
+| Restart Router | Power-cycles the router |
+| Watchdog | Shows whether the plug is armed. Click to pause or resume |
+
+While paused, checks are still logged but the router is never restarted.
+
+## Reading the Log
 
 ```bash
-# Restart events
-tail logs/router-watchdog.log
-
-# Cron output
-tail logs/cron.log
-
-# Container logs
-docker compose logs -f
+docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 ```
+
+| Message | Meaning |
+|---------|---------|
+| `CHECK FAILED - DNS lookup failed` | The plug is online but couldn't look up the name: a DNS fault |
+| `CHECK FAILED - DNS OK, but no ping reply` | The name resolved but nothing answered: not a DNS fault |
+| `DEVICE OFFLINE` | The plug lost contact with the MQTT broker |
+| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since it last connected, including any already logged |
+| `POWER OFF` / `ROUTER RESTARTED` | The router was power-cycled |
+| `RESTART REQUESTED` | Someone used the dashboard button |
+
+Failed checks, recoveries and restarts are also kept in `failed-checks.log`, shown in the dashboard's **Failed Checks** panel (latest 500 lines). Routine messages don't go there, so old failures aren't pushed out.
+
+Successful checks aren't logged, apart from the first one and any that follow a failure.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `config.py` | Shared configuration and MQTT utilities |
-| `reset_timer.py` | Resets the watchdog timer (run by cron) |
-| `seed_rule.py` | Programs the watchdog rule into the device (run once) |
-| `monitor.py` | Logs power events and restarts |
+| `config.py` | Shared configuration, the plug's rules, and MQTT utilities |
+| `seed_rule.py` | Programs the rules into the plug |
+| `ping.py` | Runs one check on demand |
+| `monitor.py` | Logs failed checks, power events and restarts |
+| `web.py` | Dashboard |
+| `entrypoint.sh` | Starts the dashboard and monitor |
 | `Dockerfile` | Container image |
 | `docker-compose.yml` | Deployment config |
 | `.env.example` | Template for credentials (copy to `.env`) |
@@ -154,17 +153,15 @@ docker run -d \
   --name router-watchdog \
   --restart unless-stopped \
   --env-file ~/router-watchdog/.env \
+  -p 127.0.0.1:5000:5000 \
   -v ~/router-watchdog/logs:/var/log \
   router-watchdog:latest
 ```
 
-### 4. Seed the Rule (First Time Only)
+### 4. Program the Plug
 
 ```bash
-docker run --rm \
-  --env-file ~/router-watchdog/.env \
-  router-watchdog:latest \
-  python3 seed_rule.py
+docker exec router-watchdog python3 seed_rule.py
 ```
 
 ### 5. Verify
@@ -183,27 +180,36 @@ tail ~/router-watchdog/logs/router-watchdog.log
 # Install
 pip install -r requirements.txt
 
-# Seed rule (once)
+# Load settings, and log somewhere writable
+set -a; . ./.env; set +a
+export LOG_FILE=./router-watchdog.log
+
+# Program the plug
 python3 seed_rule.py
 
-# Add cron job
-(crontab -l; echo "*/15 * * * * /usr/bin/python3 $(pwd)/reset_timer.py") | crontab -
-
-# Run monitor (optional, for logging restarts)
+# Run the monitor (optional, for logging)
 python3 monitor.py
 ```
 
-## How the Tasmota Rule Works
+## How the Tasmota Rules Work
 
 ```
-ON System#Boot DO RuleTimer1 1800 ENDON
-ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 3600 ENDON
+Rule1  ON System#Init DO RuleTimer1 1920 ENDON
+       ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 3840 ENDON
+
+Rule2  ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
+
+Rule3  ON System#Init DO RuleTimer2 60 ENDON
+       ON Rules#Timer=2 DO Backlog RuleTimer2 300; Ping4 google.com ENDON
+       ON Ping#google.com#Success==0 DO Add1 1 ENDON
+       ON Mqtt#Connected DO Backlog Publish stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON
 ```
 
-- On boot: Start a 30-minute countdown
-- When timer expires: Turn off → wait 30 seconds → turn on → restart timer (1 hour fallback)
+- **Rule1** is the dead man's switch. After a restart it allows twice as long before trying again.
+- **Rule2** resets the countdown when a ping succeeds.
+- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects.
 
-The cron job keeps resetting `RuleTimer1` before it expires. If it can't (because internet is down), the timer runs out and triggers the power cycle.
+The rules use all three Tasmota rule slots, `RuleTimer1`, `RuleTimer2` and `Var1`. They need firmware that includes the `Ping` command.
 
 ## License
 

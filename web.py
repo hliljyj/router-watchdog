@@ -7,16 +7,21 @@ Simple dashboard to view logs and trigger actions.
 
 import subprocess
 import sys
-from flask import Flask, jsonify, render_template_string
+from datetime import datetime
+from flask import Flask, jsonify, render_template_string, request
 
-from config import load_config
+from config import (
+    DeviceError, build_rules, get_rule, load_config, rule_enabled, rule_text,
+    send_commands, set_rule_enabled, set_timer,
+)
 
 config = load_config()
 
 app = Flask(__name__)
 
 LOG_FILE = config["log_file"]
-CRON_LOG = "/var/log/cron.log"
+FAILURES_FILE = config["failures_file"]
+SETUP_MESSAGE = "The rules on the plug are missing or out of date. Click Initialize Rules."
 
 HTML = """
 <!DOCTYPE html>
@@ -38,14 +43,14 @@ HTML = """
   .btn-reset { background: #0f3460; color: white; }
   .btn-refresh { background: #533483; color: white; }
   .btn-restart { background: #b5179e; color: white; }
-  .btn-cron { background: #2d6a4f; color: white; }
-  .btn-cron.off { background: #6c757d; }
+  .btn-watchdog { background: #2d6a4f; color: white; }
+  .btn-watchdog.off { background: #6c757d; }
   .status { margin-bottom: 20px; padding: 10px; border-radius: 4px; display: none; }
   .status.success { display: block; background: #1b4332; color: #95d5b2; }
   .status.error { display: block; background: #462124; color: #f4978e; }
   .status.running { display: block; background: #1b3a4b; color: #89c2d9; }
   .logs { display: flex; gap: 20px; }
-  .log-panel { flex: 1; }
+  .log-panel { flex: 1; min-width: 0; }
   .log-panel h2 { color: #00d4ff; margin-bottom: 8px; font-size: 14px; }
   pre {
     background: #0f0f23; padding: 12px; border-radius: 4px; overflow: auto;
@@ -57,10 +62,10 @@ HTML = """
 <body>
   <h1>Router Watchdog</h1>
   <div class="actions">
-    <button class="btn-seed" onclick="run('seed')">Initialize Rule</button>
-    <button class="btn-reset" onclick="run('ping')">Ping</button>
+    <button class="btn-seed" onclick="run('seed')">Initialize Rules</button>
+    <button class="btn-reset" onclick="run('ping')">Check Now</button>
     <button class="btn-restart" onclick="if(confirm('Restart the router?'))run('restart')">Restart Router</button>
-    <button id="btn-cron" class="btn-cron" onclick="toggleCron()">Auto Ping: ...</button>
+    <button id="btn-watchdog" class="btn-watchdog off" onclick="toggleWatchdog()" disabled>Watchdog: ...</button>
     <button class="btn-refresh" onclick="refreshLogs()">Refresh Logs</button>
   </div>
   <div id="status" class="status"></div>
@@ -70,8 +75,8 @@ HTML = """
       <pre id="monitor-log">Loading...</pre>
     </div>
     <div class="log-panel">
-      <h2>Cron Log</h2>
-      <pre id="cron-log">Loading...</pre>
+      <h2>Failed Checks</h2>
+      <pre id="failures-log">Loading...</pre>
     </div>
   </div>
 <script>
@@ -94,6 +99,7 @@ HTML = """
       setStatus('Request failed: ' + e, 'error');
     }
     btns.forEach(b => b.disabled = false);
+    updateWatchdog();
   }
 
   async function refreshLogs() {
@@ -101,7 +107,7 @@ HTML = """
       const res = await fetch('/api/logs');
       const data = await res.json();
       document.getElementById('monitor-log').textContent = data.monitor || '(empty)';
-      document.getElementById('cron-log').textContent = data.cron || '(empty)';
+      document.getElementById('failures-log').textContent = data.failures || 'No failed checks recorded';
     } catch (e) {
       console.error(e);
     }
@@ -112,40 +118,83 @@ HTML = """
     document.querySelectorAll('pre').forEach(el => el.scrollTop = el.scrollHeight);
   }
 
-  async function updateCronStatus() {
+  let watchdogState = null;
+
+  async function updateWatchdog() {
+    const btn = document.getElementById('btn-watchdog');
+    btn.disabled = true;
     try {
-      const res = await fetch('/api/cron');
+      const res = await fetch('/api/watchdog');
       const data = await res.json();
-      const btn = document.getElementById('btn-cron');
-      btn.textContent = 'Auto Ping: ' + (data.enabled ? 'ON' : 'OFF');
-      btn.className = 'btn-cron' + (data.enabled ? '' : ' off');
+      watchdogState = data.state;
+      if (data.state === 'setup')
+        setStatus('The rules on the plug are missing or out of date. Click Initialize Rules.', 'error');
+      if (data.state === 'offline')
+        setStatus('Cannot reach the plug: ' + data.message, 'error');
     } catch (e) {
-      console.error(e);
+      watchdogState = null;
     }
+    const labels = {
+      armed: 'Watchdog: ON (click to pause)',
+      paused: 'Watchdog: PAUSED (click to resume)',
+      setup: 'Watchdog: NEEDS SETUP',
+      offline: 'Watchdog: PLUG OFFLINE (click to retry)',
+    };
+    btn.textContent = labels[watchdogState] || 'Watchdog: UNKNOWN (click to retry)';
+    btn.className = 'btn-watchdog' + (watchdogState === 'armed' ? '' : ' off');
+    btn.disabled = watchdogState === 'setup';
   }
 
-  async function toggleCron() {
+  async function toggleWatchdog() {
+    const action = { armed: 'pause', paused: 'resume' }[watchdogState];
+    if (!action) return updateWatchdog();
     const btns = document.querySelectorAll('button');
     btns.forEach(b => b.disabled = true);
-    setStatus('Toggling auto ping...', 'running');
+    setStatus('Waiting for the plug to confirm...', 'running');
     try {
-      const res = await fetch('/api/cron', { method: 'POST' });
+      const res = await fetch('/api/watchdog', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
       const data = await res.json();
-      setStatus(data.message, 'success');
-      updateCronStatus();
+      setStatus(data.message, data.success ? 'success' : 'error');
+      refreshLogs();
     } catch (e) {
       setStatus('Request failed: ' + e, 'error');
     }
     btns.forEach(b => b.disabled = false);
+    updateWatchdog();
   }
 
   refreshLogs().then(scrollToBottom);
-  updateCronStatus();
+  updateWatchdog();
   setInterval(() => refreshLogs().then(scrollToBottom), 30000);
 </script>
 </body>
 </html>
 """
+
+
+def log_action(message: str) -> None:
+    """Add a dashboard action to the monitor log, so restarts can be explained."""
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+    with open(LOG_FILE, "a") as f:
+        f.write(f"{stamp} [INFO] {message}\n")
+
+
+def get_state() -> str:
+    """Return 'armed', 'paused' or 'setup' (rules missing or out of date)."""
+    names = ("Rule1", "Rule2", "Rule3")
+    replies = dict(zip(names, send_commands(config, [get_rule(n) for n in names])))
+    expected = build_rules(config["timer_seconds"])
+
+    for name in names:
+        if rule_text(replies[name], name) != " ".join(expected[name].split()):
+            return "setup"
+    if not (rule_enabled(replies["Rule2"], "Rule2") and rule_enabled(replies["Rule3"], "Rule3")):
+        return "setup"
+    return "armed" if rule_enabled(replies["Rule1"], "Rule1") else "paused"
 
 
 @app.route("/healthz")
@@ -168,14 +217,19 @@ def logs():
         except FileNotFoundError:
             return ""
 
-    return jsonify(monitor=read_log(LOG_FILE), cron=read_log(CRON_LOG))
+    # Include the previous file so the panel isn't empty just after rotation
+    failures = read_log(FAILURES_FILE + ".1", 500) + read_log(FAILURES_FILE, 500)
+    return jsonify(
+        monitor=read_log(LOG_FILE),
+        failures="".join(failures.splitlines(keepends=True)[-500:]),
+    )
 
 
 @app.route("/api/seed", methods=["POST"])
 def seed():
     result = subprocess.run(
         [sys.executable, "/app/seed_rule.py"],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=60,
     )
     return jsonify(
         success=result.returncode == 0,
@@ -183,64 +237,52 @@ def seed():
     )
 
 
-CRON_ENTRY = '*/15 * * * * cd /app && export $(cat /app/.env | xargs) && /usr/local/bin/python3 /app/ping.py >> /var/log/cron.log 2>&1; tail -n 1000 /var/log/cron.log > /var/log/cron.log.tmp && mv /var/log/cron.log.tmp /var/log/cron.log'
+@app.route("/api/watchdog", methods=["GET"])
+def watchdog_status():
+    """Ask the plug itself whether it is armed, so the answer is never stale."""
+    try:
+        return jsonify(state=get_state())
+    except DeviceError as e:
+        return jsonify(state="offline", message=str(e))
 
 
-@app.route("/api/cron", methods=["GET"])
-def cron_status():
-    result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-    enabled = "ping.py" in result.stdout
-    return jsonify(enabled=enabled)
-
-
-@app.route("/api/cron", methods=["POST"])
-def cron_toggle():
-    result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-    enabled = "ping.py" in result.stdout
-
-    if enabled:
-        # Remove cron job
-        subprocess.run(["crontab", "-r"], capture_output=True)
-        return jsonify(success=True, message="Auto ping disabled")
-    else:
-        # Add cron job
-        subprocess.run(
-            ["crontab", "-"],
-            input=CRON_ENTRY + "\n",
-            capture_output=True, text=True,
-        )
-        return jsonify(success=True, message="Auto ping enabled (every 15 min)")
+@app.route("/api/watchdog", methods=["POST"])
+def watchdog_set():
+    action = (request.get_json(silent=True) or {}).get("action")
+    try:
+        if action == "pause":
+            send_commands(config, [set_rule_enabled("Rule1", False)])
+            log_action("WATCHDOG PAUSED from the dashboard")
+            return jsonify(success=True, message="Watchdog paused. The router will not be restarted.")
+        if action == "resume":
+            if get_state() == "setup":
+                return jsonify(success=False, message=SETUP_MESSAGE)
+            # Fresh countdown before arming, in case the old one is about to expire
+            send_commands(config, [
+                set_timer(1, config["timer_seconds"]),
+                set_rule_enabled("Rule1", True),
+            ])
+            log_action("WATCHDOG RESUMED from the dashboard")
+            return jsonify(success=True, message="Watchdog armed")
+    except DeviceError as e:
+        return jsonify(success=False, message=str(e))
+    return jsonify(success=False, message="Unknown action"), 400
 
 
 @app.route("/api/restart", methods=["POST"])
 def restart():
-    from config import create_mqtt_client
-    import time as _time
-    import threading
-
-    device_topic = config["device_topic"]
-    done = threading.Event()
-
-    def on_connect(client, userdata, flags, rc, properties=None):
-        if rc == 0:
-            client.publish(f"cmnd/{device_topic}/RuleTimer1", "5", qos=0)
-            done.set()
-
-    client = create_mqtt_client(f"router-wd-restart-{int(_time.time())}", config)
-    client.on_connect = on_connect
-
     try:
-        client.connect(config["broker"], config["port"], keepalive=30)
-        client.loop_start()
-        done.wait(timeout=10)
-        client.loop_stop()
-        client.disconnect()
-    except Exception as e:
+        # Rule1 does the power-cycle, so it can't work while paused
+        state = get_state()
+        if state == "setup":
+            return jsonify(success=False, message=SETUP_MESSAGE)
+        if state == "paused":
+            return jsonify(success=False, message="The watchdog is paused. Resume it before restarting.")
+        log_action("RESTART REQUESTED from the dashboard")
+        send_commands(config, [set_timer(1, 5)])
+    except DeviceError as e:
         return jsonify(success=False, message=str(e))
-
-    if done.is_set():
-        return jsonify(success=True, message="Router will restart in ~5 seconds")
-    return jsonify(success=False, message="Failed to send restart command")
+    return jsonify(success=True, message="Router will restart in ~5 seconds")
 
 
 @app.route("/api/ping", methods=["POST"])

@@ -2,15 +2,16 @@
 """
 Router Watchdog - Monitor
 
-Listens for power events and logs when the router is restarted.
+Listens to the plug and logs failed checks and router restarts.
 Runs continuously as a background service.
 """
 
 import json
 import time
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
-from config import load_config, create_mqtt_client
+from config import load_config, create_mqtt_client, parse_ping
 
 config = load_config()
 
@@ -25,12 +26,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Failed checks and what followed also go to their own file, so routine
+# messages never push them out. Holds years of normal use (about 6 MB at most).
+FAILURE = {"failure": True}
+failures = RotatingFileHandler(config["failures_file"], maxBytes=1_000_000, backupCount=5)
+failures.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+failures.addFilter(lambda record: getattr(record, "failure", False))
+logging.getLogger().addHandler(failures)
+
 
 class PowerMonitor:
     def __init__(self):
         self.last_power_state = None
         self.power_off_time = None
         self.device_offline_time = None
+        self.failed_checks = 0
+        self.last_check_ok = None
+        self.last_failure = None
         self.device_topic = config["device_topic"]
 
     def on_connect(self, client, userdata, flags, rc, properties=None):
@@ -40,6 +52,8 @@ class PowerMonitor:
             client.subscribe(f"stat/{self.device_topic}/RESULT")
             client.subscribe(f"tele/{self.device_topic}/STATE")
             client.subscribe(f"tele/{self.device_topic}/LWT")
+            client.subscribe(f"tele/{self.device_topic}/RESULT")
+            client.subscribe(f"stat/{self.device_topic}/WATCHDOG")
         else:
             logger.error(f"Connection failed with code {rc}")
 
@@ -57,6 +71,40 @@ class PowerMonitor:
         lwt_state = self._parse_lwt_state(msg.topic, payload)
         if lwt_state:
             self._handle_lwt_change(lwt_state)
+            return
+
+        if msg.topic == f"tele/{self.device_topic}/RESULT":
+            result = parse_ping(payload)
+            if result:
+                self._handle_check(result)
+        elif msg.topic == f"stat/{self.device_topic}/WATCHDOG":
+            self._handle_failure_report(payload)
+
+    def _handle_check(self, result: dict):
+        """Log every failed check, and the first good one after a failure."""
+        if result["ok"]:
+            if self.last_check_ok is None:
+                logger.info("CHECK OK - DNS and ping working")
+            elif not self.last_check_ok:
+                logger.info(f"CHECK OK - recovered after {self.failed_checks} failed check(s)", extra=FAILURE)
+            self.failed_checks = 0
+        else:
+            self.failed_checks += 1
+            self.last_failure = result["reason"]
+            logger.warning(f"CHECK FAILED - {result['reason']} ({self.failed_checks} in a row)", extra=FAILURE)
+        self.last_check_ok = result["ok"]
+
+    def _handle_failure_report(self, payload: str):
+        """Log the plug's own failure count, sent each time it reconnects.
+
+        This covers checks that failed while the plug couldn't reach us.
+        """
+        try:
+            count = int(float(payload))
+        except ValueError:
+            return  # empty until the first failure after the plug starts
+        if count > 0:
+            logger.warning(f"PLUG REPORT - {count} check(s) failed since it last connected", extra=FAILURE)
 
     def _parse_power_state(self, topic: str, payload: str) -> str | None:
         """Extract power state from various MQTT message formats."""
@@ -100,14 +148,21 @@ class PowerMonitor:
 
         if new_state == "OFF" and self.last_power_state != "OFF":
             self.power_off_time = now
-            logger.warning("POWER OFF - router power cut")
+            if self.failed_checks:
+                logger.warning(
+                    f"POWER OFF - router power cut after {self.failed_checks} "
+                    f"failed check(s), last: {self.last_failure}",
+                    extra=FAILURE,
+                )
+            else:
+                logger.warning("POWER OFF - router power cut, no failed checks seen beforehand", extra=FAILURE)
 
         elif new_state == "ON" and self.last_power_state == "OFF":
             if self.power_off_time:
                 downtime = (now - self.power_off_time).total_seconds()
-                logger.warning(f"ROUTER RESTARTED - was off for {downtime:.1f}s")
+                logger.warning(f"ROUTER RESTARTED - was off for {downtime:.1f}s", extra=FAILURE)
             else:
-                logger.warning("POWER ON - router restarted")
+                logger.warning("POWER ON - router restarted", extra=FAILURE)
             self.power_off_time = None
 
         self.last_power_state = new_state
