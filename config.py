@@ -16,6 +16,13 @@ import paho.mqtt.client as mqtt
 PING_HOST = "google.com"
 CHECK_SECONDS = 300
 
+# How long checks are held off around a restart, so they can't interrupt it
+HOLD_SECONDS = 120
+
+# Addresses the plug reports when the name didn't resolve: ESP32 gives an empty
+# one, ESP8266 gives 255.255.255.255
+UNRESOLVED_IPS = ("", "0.0.0.0", "255.255.255.255")
+
 # Required environment variables
 REQUIRED_VARS = ["BROKER", "USERNAME", "PASSWORD", "DEVICE_TOPIC"]
 
@@ -59,21 +66,28 @@ def build_rules(timer: int) -> dict:
 
     System#Init is used rather than System#Boot because System#Boot only fires
     once MQTT is connected, so it would not arm the plug during an outage.
+
+    Tasmota has a single delay timer, and any other command cancels a Delay in
+    progress. Rule1 therefore postpones the next check and gives a ping already
+    under way 10s to finish. Otherwise a check could end the power-off early.
     """
     return {
         # Dead man's switch: power-cycle the router if the countdown runs out
         "Rule1": (
             f"ON System#Init DO RuleTimer1 {timer} ENDON "
-            f"ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 {timer * 2} ENDON"
+            f"ON Rules#Timer=1 DO Backlog RuleTimer2 {HOLD_SECONDS}; Delay 100; "
+            f"Power Off; Delay 300; Power On; RuleTimer1 {timer * 2} ENDON"
         ),
         # A successful ping resets the countdown
         "Rule2": f"ON Ping#{PING_HOST}#Success>0 DO RuleTimer1 {timer} ENDON",
-        # Ping regularly, count failures, and report the count on reconnecting
+        # Ping regularly, count failures, and report the count on reconnecting.
+        # The report is retained, and the monitor subtracts what it has logged,
+        # so a count isn't lost if the monitor is away when it is sent.
         "Rule3": (
             "ON System#Init DO RuleTimer2 60 ENDON "
             f"ON Rules#Timer=2 DO Backlog RuleTimer2 {CHECK_SECONDS}; Ping4 {PING_HOST} ENDON "
             f"ON Ping#{PING_HOST}#Success==0 DO Add1 1 ENDON "
-            "ON Mqtt#Connected DO Backlog Publish stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON"
+            "ON Mqtt#Connected DO Publish2 stat/%topic%/WATCHDOG %var1% ENDON"
         ),
     }
 
@@ -103,7 +117,7 @@ def parse_ping(payload: str) -> dict | None:
     ip = info.get("IP") or ""
     if ok:
         reason = "OK"
-    elif not ip:  # Tasmota reports an empty IP when the name didn't resolve
+    elif ip in UNRESOLVED_IPS:
         reason = f"DNS lookup failed for {PING_HOST}"
     else:
         reason = f"DNS OK, but no ping reply from {PING_HOST} ({ip})"
@@ -204,3 +218,8 @@ def set_rule_text(name: str, text: str) -> tuple:
 def get_rule(name: str) -> tuple:
     """Command that reads a rule back."""
     return (name, "", json_reply(lambda data: rule_enabled(data, name) is not None))
+
+
+def get_timers() -> tuple:
+    """Command that reads all the rule timers."""
+    return ("RuleTimer", "", json_reply(lambda data: "T1" in data))

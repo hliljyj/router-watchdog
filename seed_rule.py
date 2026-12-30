@@ -20,12 +20,12 @@ def seed_rules(config: dict) -> None:
 
     # Long countdown first, so the router isn't cut while rules are changing
     commands = [set_timer(1, timer * 2)]
-    # Rule1 goes last: don't arm the switch until the pings that reset it are set up
-    for name in ("Rule2", "Rule3", "Rule1"):
-        commands.append(set_rule_text(name, rules[name]))
-        commands.append(set_rule_enabled(name, True))
+    for name in ("Rule2", "Rule3"):
+        commands += [set_rule_text(name, rules[name]), set_rule_enabled(name, True)]
     # Start checking now rather than waiting for the plug to reboot
     commands.append(set_timer(2, 10))
+    # Rule1 goes last: don't arm the switch until the checks that reset it are running
+    commands += [set_rule_text("Rule1", rules["Rule1"]), set_rule_enabled("Rule1", True)]
 
     send_commands(config, commands)
 

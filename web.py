@@ -7,13 +7,15 @@ Simple dashboard to view logs and trigger actions.
 
 import subprocess
 import sys
+import time
 from datetime import datetime
 from flask import Flask, jsonify, render_template_string, request
 
 from config import (
-    DeviceError, build_rules, get_rule, load_config, rule_enabled, rule_text,
-    send_commands, set_rule_enabled, set_timer,
+    HOLD_SECONDS, DeviceError, build_rules, get_rule, get_timers, load_config,
+    rule_enabled, rule_text, send_commands, set_rule_enabled, set_timer,
 )
+from seed_rule import seed_rules
 
 config = load_config()
 
@@ -21,7 +23,12 @@ app = Flask(__name__)
 
 LOG_FILE = config["log_file"]
 FAILURES_FILE = config["failures_file"]
-SETUP_MESSAGE = "The rules on the plug are missing or out of date. Click Initialize Rules."
+SETUP_MESSAGE = (
+    "The rules on the plug are missing or out of date, or its checks have stopped. "
+    "Click Initialize Rules."
+)
+# Long enough for a ping that has already started to finish
+PING_WAIT_SECONDS = 6
 
 HTML = """
 <!DOCTYPE html>
@@ -99,7 +106,7 @@ HTML = """
       setStatus('Request failed: ' + e, 'error');
     }
     btns.forEach(b => b.disabled = false);
-    updateWatchdog();
+    updateWatchdog(true);
   }
 
   async function refreshLogs() {
@@ -119,34 +126,38 @@ HTML = """
   }
 
   let watchdogState = null;
+  let watchdogArmed = false;
 
-  async function updateWatchdog() {
+  // After an action, keep its message on screen instead of replacing it
+  async function updateWatchdog(afterAction = false) {
     const btn = document.getElementById('btn-watchdog');
     btn.disabled = true;
     try {
       const res = await fetch('/api/watchdog');
       const data = await res.json();
       watchdogState = data.state;
-      if (data.state === 'setup')
-        setStatus('The rules on the plug are missing or out of date. Click Initialize Rules.', 'error');
-      if (data.state === 'offline')
+      watchdogArmed = data.armed === true;
+      if (!afterAction && data.state === 'setup')
+        setStatus(data.message, 'error');
+      if (!afterAction && data.state === 'offline')
         setStatus('Cannot reach the plug: ' + data.message, 'error');
     } catch (e) {
       watchdogState = null;
+      watchdogArmed = false;
     }
     const labels = {
       armed: 'Watchdog: ON (click to pause)',
       paused: 'Watchdog: PAUSED (click to resume)',
-      setup: 'Watchdog: NEEDS SETUP',
+      setup: 'Watchdog: NEEDS SETUP ' + (watchdogArmed ? '(click to pause)' : '(not armed)'),
       offline: 'Watchdog: PLUG OFFLINE (click to retry)',
     };
     btn.textContent = labels[watchdogState] || 'Watchdog: UNKNOWN (click to retry)';
     btn.className = 'btn-watchdog' + (watchdogState === 'armed' ? '' : ' off');
-    btn.disabled = watchdogState === 'setup';
+    btn.disabled = watchdogState === 'setup' && !watchdogArmed;
   }
 
   async function toggleWatchdog() {
-    const action = { armed: 'pause', paused: 'resume' }[watchdogState];
+    const action = { armed: 'pause', setup: 'pause', paused: 'resume' }[watchdogState];
     if (!action) return updateWatchdog();
     const btns = document.querySelectorAll('button');
     btns.forEach(b => b.disabled = true);
@@ -164,7 +175,7 @@ HTML = """
       setStatus('Request failed: ' + e, 'error');
     }
     btns.forEach(b => b.disabled = false);
-    updateWatchdog();
+    updateWatchdog(true);
   }
 
   refreshLogs().then(scrollToBottom);
@@ -183,18 +194,37 @@ def log_action(message: str) -> None:
         f.write(f"{stamp} [INFO] {message}\n")
 
 
-def get_state() -> str:
-    """Return 'armed', 'paused' or 'setup' (rules missing or out of date)."""
+def checks_running() -> bool:
+    """Whether the plug's check timer is counting down."""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(2)  # the timer reads 0 for a moment each time a check starts
+        if send_commands(config, [get_timers()])[0].get("T2"):
+            return True
+    return False
+
+
+def get_state() -> tuple[str, bool]:
+    """
+    Return the watchdog's state and whether it can currently restart the router.
+
+    The state is 'armed', 'paused' or 'setup' (rules missing or out of date, or
+    checks not running).
+    """
     names = ("Rule1", "Rule2", "Rule3")
     replies = dict(zip(names, send_commands(config, [get_rule(n) for n in names])))
     expected = build_rules(config["timer_seconds"])
+    armed = bool(rule_enabled(replies["Rule1"], "Rule1"))
 
-    for name in names:
-        if rule_text(replies[name], name) != " ".join(expected[name].split()):
-            return "setup"
-    if not (rule_enabled(replies["Rule2"], "Rule2") and rule_enabled(replies["Rule3"], "Rule3")):
-        return "setup"
-    return "armed" if rule_enabled(replies["Rule1"], "Rule1") else "paused"
+    ready = (
+        all(rule_text(replies[n], n) == " ".join(expected[n].split()) for n in names)
+        and rule_enabled(replies["Rule2"], "Rule2")
+        and rule_enabled(replies["Rule3"], "Rule3")
+        and checks_running()
+    )
+    if not ready:
+        return "setup", armed
+    return ("armed" if armed else "paused"), armed
 
 
 @app.route("/healthz")
@@ -227,23 +257,22 @@ def logs():
 
 @app.route("/api/seed", methods=["POST"])
 def seed():
-    result = subprocess.run(
-        [sys.executable, "/app/seed_rule.py"],
-        capture_output=True, text=True, timeout=60,
-    )
-    return jsonify(
-        success=result.returncode == 0,
-        message=result.stdout.strip() or result.stderr.strip(),
-    )
+    try:
+        seed_rules(config)
+    except DeviceError as e:
+        return jsonify(success=False, message=f"Failed to initialize the rules: {e}")
+    log_action("RULES INITIALIZED from the dashboard")
+    return jsonify(success=True, message="All 3 rules saved and confirmed. The watchdog is armed.")
 
 
 @app.route("/api/watchdog", methods=["GET"])
 def watchdog_status():
     """Ask the plug itself whether it is armed, so the answer is never stale."""
     try:
-        return jsonify(state=get_state())
+        state, armed = get_state()
     except DeviceError as e:
-        return jsonify(state="offline", message=str(e))
+        return jsonify(state="offline", armed=None, message=str(e))
+    return jsonify(state=state, armed=armed, message=SETUP_MESSAGE if state == "setup" else "")
 
 
 @app.route("/api/watchdog", methods=["POST"])
@@ -255,7 +284,7 @@ def watchdog_set():
             log_action("WATCHDOG PAUSED from the dashboard")
             return jsonify(success=True, message="Watchdog paused. The router will not be restarted.")
         if action == "resume":
-            if get_state() == "setup":
+            if get_state()[0] == "setup":
                 return jsonify(success=False, message=SETUP_MESSAGE)
             # Fresh countdown before arming, in case the old one is about to expire
             send_commands(config, [
@@ -273,16 +302,20 @@ def watchdog_set():
 def restart():
     try:
         # Rule1 does the power-cycle, so it can't work while paused
-        state = get_state()
+        state, _ = get_state()
         if state == "setup":
             return jsonify(success=False, message=SETUP_MESSAGE)
         if state == "paused":
             return jsonify(success=False, message="The watchdog is paused. Resume it before restarting.")
         log_action("RESTART REQUESTED from the dashboard")
+        # A ping that succeeds now would reset the countdown and cancel the restart,
+        # so hold off the next check and let any ping already under way finish
+        send_commands(config, [set_timer(2, HOLD_SECONDS)])
+        time.sleep(PING_WAIT_SECONDS)
         send_commands(config, [set_timer(1, 5)])
     except DeviceError as e:
         return jsonify(success=False, message=str(e))
-    return jsonify(success=True, message="Router will restart in ~5 seconds")
+    return jsonify(success=True, message="Router will restart in about 15 seconds")
 
 
 @app.route("/api/ping", methods=["POST"])

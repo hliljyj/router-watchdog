@@ -80,8 +80,8 @@ Do this once, and again whenever an update changes the rules or you change `TIME
 |--------|--------------|
 | Initialize Rules | Programs the plug, confirms each rule was saved, and arms it |
 | Check Now | Runs one check and shows the result |
-| Restart Router | Power-cycles the router |
-| Watchdog | Shows whether the plug is armed. Click to pause or resume |
+| Restart Router | Power-cycles the router, about 15 seconds after it confirms |
+| Watchdog | Shows whether the plug is armed and its checks are running. Click to pause or resume |
 
 While paused, checks are still logged but the router is never restarted.
 
@@ -96,7 +96,7 @@ docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 | `CHECK FAILED - DNS lookup failed` | The plug is online but couldn't look up the name: a DNS fault |
 | `CHECK FAILED - DNS OK, but no ping reply` | The name resolved but nothing answered: not a DNS fault |
 | `DEVICE OFFLINE` | The plug lost contact with the MQTT broker |
-| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since it last connected, including any already logged |
+| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself loses power |
 | `POWER OFF` / `ROUTER RESTARTED` | The router was power-cycled |
 | `RESTART REQUESTED` | Someone used the dashboard button |
 
@@ -195,19 +195,19 @@ python3 monitor.py
 
 ```
 Rule1  ON System#Init DO RuleTimer1 1920 ENDON
-       ON Rules#Timer=1 DO Backlog Power Off; Delay 300; Power On; RuleTimer1 3840 ENDON
+       ON Rules#Timer=1 DO Backlog RuleTimer2 120; Delay 100; Power Off; Delay 300; Power On; RuleTimer1 3840 ENDON
 
 Rule2  ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
 
 Rule3  ON System#Init DO RuleTimer2 60 ENDON
        ON Rules#Timer=2 DO Backlog RuleTimer2 300; Ping4 google.com ENDON
        ON Ping#google.com#Success==0 DO Add1 1 ENDON
-       ON Mqtt#Connected DO Backlog Publish stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON
+       ON Mqtt#Connected DO Publish2 stat/%topic%/WATCHDOG %var1% ENDON
 ```
 
-- **Rule1** is the dead man's switch. After a restart it allows twice as long before trying again.
+- **Rule1** is the dead man's switch. It holds off checks for 2 minutes and waits 10 seconds before cutting power, because any other command would cancel the 30-second delay. After a restart it allows twice as long before trying again.
 - **Rule2** resets the countdown when a ping succeeds.
-- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects.
+- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects. The monitor then subtracts what it has logged.
 
 The rules use all three Tasmota rule slots, `RuleTimer1`, `RuleTimer2` and `Var1`. They need firmware that includes the `Ping` command.
 

@@ -8,7 +8,7 @@ test: the plug runs its own checks every few minutes without it.
 
 import sys
 from config import (
-    PING_HOST, DeviceError, json_reply, load_config, parse_ping, send_commands,
+    PING_HOST, DeviceError, get_timers, load_config, parse_ping, send_commands,
 )
 
 
@@ -16,7 +16,7 @@ def ping(config: dict) -> tuple[dict, int]:
     """Return the ping result and the seconds left on the countdown."""
     return tuple(send_commands(config, [
         ("Ping4", PING_HOST, lambda topic, payload: parse_ping(payload)),
-        ("RuleTimer", "", json_reply(lambda data: "T1" in data)),
+        get_timers(),
     ], timeout=20))
 
 

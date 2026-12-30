@@ -78,7 +78,7 @@ class PowerMonitor:
             if result:
                 self._handle_check(result)
         elif msg.topic == f"stat/{self.device_topic}/WATCHDOG":
-            self._handle_failure_report(payload)
+            self._handle_failure_report(client, payload)
 
     def _handle_check(self, result: dict):
         """Log every failed check, and the first good one after a failure."""
@@ -94,7 +94,7 @@ class PowerMonitor:
             logger.warning(f"CHECK FAILED - {result['reason']} ({self.failed_checks} in a row)", extra=FAILURE)
         self.last_check_ok = result["ok"]
 
-    def _handle_failure_report(self, payload: str):
+    def _handle_failure_report(self, client, payload: str):
         """Log the plug's own failure count, sent each time it reconnects.
 
         This covers checks that failed while the plug couldn't reach us.
@@ -102,9 +102,13 @@ class PowerMonitor:
         try:
             count = int(float(payload))
         except ValueError:
-            return  # empty until the first failure after the plug starts
+            return  # empty: no failures since the plug started, or we just cleared it
         if count > 0:
-            logger.warning(f"PLUG REPORT - {count} check(s) failed since it last connected", extra=FAILURE)
+            logger.warning(f"PLUG REPORT - {count} check(s) failed since its last report", extra=FAILURE)
+            # Acknowledge: take off what we logged, keeping any newer failures, and
+            # clear the retained report so it isn't logged again
+            client.publish(f"cmnd/{self.device_topic}/Sub1", str(count))
+            client.publish(f"stat/{self.device_topic}/WATCHDOG", None, retain=True)
 
     def _parse_power_state(self, topic: str, payload: str) -> str | None:
         """Extract power state from various MQTT message formats."""
