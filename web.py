@@ -23,6 +23,8 @@ from seed_rule import seed_rules
 config = load_config()
 
 app = Flask(__name__)
+# Actions only send a password and a short word, so refuse anything much bigger
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024
 
 LOG_FILE = config["log_file"]
 FAILURES_FILE = config["failures_file"]
@@ -43,6 +45,8 @@ blocked_until = 0.0
 # Passwords are checked one at a time, so guesses can't be sped up by sending many
 password_lock = threading.Lock()
 WRONG_PASSWORD_SECONDS = 1
+# Give up after this long, so an action can't run long after it was requested
+PASSWORD_WAIT_SECONDS = 3
 
 HTML = """
 <!DOCTYPE html>
@@ -275,17 +279,23 @@ def require_password():
 
     Only JSON requests are read, which browsers don't let other websites send here.
     """
-    if request.method != "POST":
+    if request.method != "POST" or request.url_rule is None:
         return None
     expected = config["dashboard_password"]
     if not expected:
         return jsonify(success=False, message="Set DASHBOARD_PASSWORD in .env to use the dashboard buttons."), 503
     given = json_body().get("password")
-    given = given if isinstance(given, str) else ""
-    with password_lock:
+    if not isinstance(given, str) or not given:
+        # Not a guess, so refuse it without making real attempts wait
+        return jsonify(success=False, message="Password required"), 401
+    if not password_lock.acquire(timeout=PASSWORD_WAIT_SECONDS):
+        return jsonify(success=False, message="Too many password attempts. Nothing was done. Try again shortly."), 429
+    try:
         if hmac.compare_digest(given.encode("utf-8", "replace"), expected.encode("utf-8", "replace")):
             return None
         time.sleep(WRONG_PASSWORD_SECONDS)
+    finally:
+        password_lock.release()
     return jsonify(success=False, message="Wrong password"), 401
 
 

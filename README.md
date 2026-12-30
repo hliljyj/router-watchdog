@@ -52,10 +52,10 @@ USERNAME=your_mqtt_user
 PASSWORD=your_mqtt_password
 DEVICE_TOPIC=tasmota_XXXXXX
 TIMER_SECONDS=1920
-DASHBOARD_PASSWORD=choose_a_long_password
+DASHBOARD_PASSWORD=
 ```
 
-`DASHBOARD_PASSWORD` is asked for each time you use a dashboard button. Without it, the buttons are refused. Use letters and numbers only, as Docker can treat characters such as `$` and `#` specially. To change it, edit `.env` and recreate the container.
+Set `DASHBOARD_PASSWORD` to a long password of your own. It is asked for each time you use a dashboard button. If it is empty, the buttons are refused. Use letters and numbers only, as Docker can treat characters such as `$` and `#` specially. To change it, edit `.env` and recreate the container.
 
 ### 2. Start
 
