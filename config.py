@@ -16,8 +16,14 @@ import paho.mqtt.client as mqtt
 PING_HOST = "google.com"
 CHECK_SECONDS = 300
 
-# How long checks are held off around a restart, so they can't interrupt it
+# How long the router stays off, and how long checks are held off around a restart
+OFF_SECONDS = 30
 HOLD_SECONDS = 120
+
+# Countdown used when the plug starts up, until a check succeeds. If it can't join
+# the Wi-Fi, Tasmota restarts itself after 1000-1750s, which resets the countdown,
+# so this has to be shorter or it would never run out.
+BOOT_SECONDS = 900
 
 # Addresses the plug reports when the name didn't resolve: ESP32 gives an empty
 # one, ESP8266 gives 255.255.255.255
@@ -67,19 +73,23 @@ def build_rules(timer: int) -> dict:
     System#Init is used rather than System#Boot because System#Boot only fires
     once MQTT is connected, so it would not arm the plug during an outage.
 
-    Tasmota has a single delay timer, and any other command cancels a Delay in
-    progress. Rule1 therefore postpones the next check and gives a ping already
-    under way 10s to finish. Otherwise a check could end the power-off early.
+    The power-off is timed with a rule timer, not Delay, because any other
+    command cancels a Delay in progress.
     """
     return {
-        # Dead man's switch: power-cycle the router if the countdown runs out
+        # Dead man's switch: cut the router's power if the countdown runs out.
+        # Pausing turns only this rule off.
         "Rule1": (
-            f"ON System#Init DO RuleTimer1 {timer} ENDON "
-            f"ON Rules#Timer=1 DO Backlog RuleTimer2 {HOLD_SECONDS}; Delay 100; "
-            f"Power Off; Delay 300; Power On; RuleTimer1 {timer * 2} ENDON"
+            f"ON Rules#Timer=1 DO Backlog RuleTimer2 {HOLD_SECONDS}; "
+            f"RuleTimer3 {OFF_SECONDS}; Power Off ENDON"
         ),
-        # A successful ping resets the countdown
-        "Rule2": f"ON Ping#{PING_HOST}#Success>0 DO RuleTimer1 {timer} ENDON",
+        # A successful ping resets the countdown. Turning the router back on is also
+        # here, not in Rule1, so that pausing can never leave it off.
+        "Rule2": (
+            f"ON System#Init DO Backlog Power On; RuleTimer1 {min(BOOT_SECONDS, timer)} ENDON "
+            f"ON Ping#{PING_HOST}#Success>0 DO RuleTimer1 {timer} ENDON "
+            f"ON Rules#Timer=3 DO Backlog Power On; RuleTimer1 {timer * 2} ENDON"
+        ),
         # Ping regularly, count failures, and report the count on reconnecting.
         # The report is retained, so the monitor still gets the latest one if it was
         # away. The plug clears its own count, and caps it in case it never reconnects.

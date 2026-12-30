@@ -5,8 +5,10 @@ Router Watchdog - Web UI
 Simple dashboard to view logs and trigger actions.
 """
 
+import functools
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from flask import Flask, jsonify, render_template_string, request
@@ -29,6 +31,13 @@ SETUP_MESSAGE = (
 )
 # Long enough for a ping that has already started to finish
 PING_WAIT_SECONDS = 6
+# Time for the plug to cut the power once told to
+CUT_WAIT_SECONDS = 10
+
+# Only one action at a time, and none while a restart is about to happen:
+# a successful check or a new countdown would cancel it
+action_lock = threading.Lock()
+blocked_until = 0.0
 
 HTML = """
 <!DOCTYPE html>
@@ -194,6 +203,21 @@ def log_action(message: str) -> None:
         f.write(f"{stamp} [INFO] {message}\n")
 
 
+def exclusive(view):
+    """Refuse an action while another one, or a restart, is in progress."""
+    @functools.wraps(view)
+    def wrapper():
+        if not action_lock.acquire(blocking=False):
+            return jsonify(success=False, message="Another action is in progress. Try again shortly."), 409
+        try:
+            if time.monotonic() < blocked_until:
+                return jsonify(success=False, message="The router is being restarted. Try again shortly."), 409
+            return view()
+        finally:
+            action_lock.release()
+    return wrapper
+
+
 def checks_running() -> bool:
     """Whether the plug's check timer is counting down."""
     for attempt in range(2):
@@ -256,6 +280,7 @@ def logs():
 
 
 @app.route("/api/seed", methods=["POST"])
+@exclusive
 def seed():
     try:
         seed_rules(config)
@@ -276,6 +301,7 @@ def watchdog_status():
 
 
 @app.route("/api/watchdog", methods=["POST"])
+@exclusive
 def watchdog_set():
     action = (request.get_json(silent=True) or {}).get("action")
     try:
@@ -299,7 +325,9 @@ def watchdog_set():
 
 
 @app.route("/api/restart", methods=["POST"])
+@exclusive
 def restart():
+    global blocked_until
     try:
         # Rule1 does the power-cycle, so it can't work while paused
         state, _ = get_state()
@@ -312,13 +340,15 @@ def restart():
         # so hold off the next check and let any ping already under way finish
         send_commands(config, [set_timer(2, HOLD_SECONDS)])
         time.sleep(PING_WAIT_SECONDS)
+        blocked_until = time.monotonic() + CUT_WAIT_SECONDS
         send_commands(config, [set_timer(1, 5)])
     except DeviceError as e:
         return jsonify(success=False, message=str(e))
-    return jsonify(success=True, message="Router will restart in about 15 seconds")
+    return jsonify(success=True, message="Router will restart in about 5 seconds")
 
 
 @app.route("/api/ping", methods=["POST"])
+@exclusive
 def ping():
     result = subprocess.run(
         [sys.executable, "/app/ping.py"],

@@ -80,7 +80,7 @@ Do this once, and again whenever an update changes the rules or you change `TIME
 |--------|--------------|
 | Initialize Rules | Programs the plug, confirms each rule was saved, and arms it |
 | Check Now | Runs one check and shows the result |
-| Restart Router | Power-cycles the router, about 15 seconds after it confirms |
+| Restart Router | Power-cycles the router. Other actions are refused until the power is cut |
 | Watchdog | Shows whether the plug is armed and its checks are running. Click to pause or resume |
 
 While paused, checks are still logged but the router is never restarted.
@@ -194,10 +194,11 @@ python3 monitor.py
 ## How the Tasmota Rules Work
 
 ```
-Rule1  ON System#Init DO RuleTimer1 1920 ENDON
-       ON Rules#Timer=1 DO Backlog RuleTimer2 120; Delay 100; Power Off; Delay 300; Power On; RuleTimer1 3840 ENDON
+Rule1  ON Rules#Timer=1 DO Backlog RuleTimer2 120; RuleTimer3 30; Power Off ENDON
 
-Rule2  ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
+Rule2  ON System#Init DO Backlog Power On; RuleTimer1 900 ENDON
+       ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
+       ON Rules#Timer=3 DO Backlog Power On; RuleTimer1 3840 ENDON
 
 Rule3  ON System#Init DO RuleTimer2 60 ENDON
        ON Rules#Timer=2 DO Backlog RuleTimer2 300; Ping4 google.com ENDON
@@ -206,11 +207,17 @@ Rule3  ON System#Init DO RuleTimer2 60 ENDON
        ON Mqtt#Connected DO Backlog Publish2 stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON
 ```
 
-- **Rule1** is the dead man's switch. It holds off checks for 2 minutes and waits 10 seconds before cutting power, because any other command would cancel the 30-second delay. After a restart it allows twice as long before trying again.
-- **Rule2** resets the countdown when a ping succeeds.
+- **Rule1** is the dead man's switch. It holds off checks for 2 minutes, starts a 30-second timer and cuts the power. Pausing turns off only this rule.
+- **Rule2** resets the countdown when a ping succeeds, and turns the router back on after 30 seconds. It then allows twice as long before another restart. When the plug starts up, it turns the router on and uses a 15-minute countdown until a check succeeds. That is shorter than the time Tasmota takes to restart itself when it can't join the Wi-Fi, which would otherwise keep resetting the countdown.
 - **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects, then starts again from 0. The count also goes back to 0 if it passes 999.
 
-The rules use all three Tasmota rule slots, `RuleTimer1`, `RuleTimer2` and `Var1`. They need firmware that includes the `Ping` command.
+The rules use all three Tasmota rule slots, `RuleTimer1` to `RuleTimer3`, and `Var1`. They need firmware that includes the `Ping` command.
+
+### Known Tasmota issue: one extra restart every 49.7 days
+
+Tasmota's clock starts again from 0 after 49.7 days of continuous running. Versions that support expressions in rules (on by default in recent releases) can't set a countdown past that point, so it ends early and the router is restarted once even though nothing is wrong.
+
+To check a plug, enter `RuleTimer8 100+20` in its console. If `T8` is about 120, it is affected. `Status 11` shows the uptime. To avoid the restart, pause the watchdog about an hour before the uptime reaches 49 days 17 hours, and resume it once that has passed.
 
 ## License
 
