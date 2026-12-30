@@ -26,7 +26,7 @@ app = Flask(__name__)
 LOG_FILE = config["log_file"]
 FAILURES_FILE = config["failures_file"]
 SETUP_MESSAGE = (
-    "The rules on the plug are missing or out of date, or its checks have stopped. "
+    "The rules on the plug are missing or out of date, or its timers have stopped. "
     "Click Initialize Rules."
 )
 # Long enough for a ping that has already started to finish
@@ -218,12 +218,13 @@ def exclusive(view):
     return wrapper
 
 
-def checks_running() -> bool:
-    """Whether the plug's check timer is counting down."""
+def timers_running() -> bool:
+    """Whether the plug's check and self-restart timers are counting down."""
     for attempt in range(2):
         if attempt:
-            time.sleep(2)  # the timer reads 0 for a moment each time a check starts
-        if send_commands(config, [get_timers()])[0].get("T2"):
+            time.sleep(2)  # a timer reads 0 for a moment when it fires
+        timers = send_commands(config, [get_timers()])[0]
+        if timers.get("T2") and timers.get("T4"):
             return True
     return False
 
@@ -233,7 +234,7 @@ def get_state() -> tuple[str, bool]:
     Return the watchdog's state and whether it can currently restart the router.
 
     The state is 'armed', 'paused' or 'setup' (rules missing or out of date, or
-    checks not running).
+    timers not running).
     """
     names = ("Rule1", "Rule2", "Rule3")
     replies = dict(zip(names, send_commands(config, [get_rule(n) for n in names])))
@@ -244,7 +245,7 @@ def get_state() -> tuple[str, bool]:
         all(rule_text(replies[n], n) == " ".join(expected[n].split()) for n in names)
         and rule_enabled(replies["Rule2"], "Rule2")
         and rule_enabled(replies["Rule3"], "Rule3")
-        and checks_running()
+        and timers_running()
     )
     if not ready:
         return "setup", armed

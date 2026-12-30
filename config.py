@@ -25,6 +25,11 @@ HOLD_SECONDS = 120
 # so this has to be shorter or it would never run out.
 BOOT_SECONDS = 900
 
+# How often the plug restarts itself. Its clock wraps after 49.7 days, and Tasmota
+# versions with expression support mishandle timers there, which would restart a
+# healthy router. Timers over 24.8 days don't work, so this has to be shorter.
+PLUG_RESTART_SECONDS = 20 * 24 * 60 * 60
+
 # Addresses the plug reports when the name didn't resolve: ESP32 gives an empty
 # one, ESP8266 gives 255.255.255.255
 UNRESOLVED_IPS = ("", "0.0.0.0", "255.255.255.255")
@@ -91,10 +96,12 @@ def build_rules(timer: int) -> dict:
             f"ON Rules#Timer=3 DO Backlog Power On; RuleTimer1 {timer * 2} ENDON"
         ),
         # Ping regularly, count failures, and report the count on reconnecting.
+        # Also restart the plug itself now and then, which leaves the router on.
         # The report is retained, so the monitor still gets the latest one if it was
         # away. The plug clears its own count, and caps it in case it never reconnects.
         "Rule3": (
-            "ON System#Init DO RuleTimer2 60 ENDON "
+            f"ON System#Init DO Backlog RuleTimer2 60; RuleTimer4 {PLUG_RESTART_SECONDS} ENDON "
+            "ON Rules#Timer=4 DO Restart 1 ENDON "
             f"ON Rules#Timer=2 DO Backlog RuleTimer2 {CHECK_SECONDS}; Ping4 {PING_HOST} ENDON "
             f"ON Ping#{PING_HOST}#Success==0 DO Add1 1 ENDON "
             "ON Var1#State>999 DO Var1 0 ENDON "
@@ -207,11 +214,15 @@ def json_reply(test):
     return check
 
 
-def set_timer(number: int, seconds: int) -> tuple:
-    """Command that sets a rule timer and confirms the plug took the value."""
+def set_timer(number: int, seconds: int, exact: bool = True) -> tuple:
+    """Command that sets a rule timer and confirms the plug took the value.
+
+    With exact=False any running timer will do, as the plug shortens a timer that
+    would pass the point where its clock wraps.
+    """
     def test(data):
         value = data.get(f"T{number}")
-        return isinstance(value, int) and seconds - 5 <= value <= seconds
+        return isinstance(value, int) and (seconds - 5 if exact else 1) <= value <= seconds
     return (f"RuleTimer{number}", str(seconds), json_reply(test))
 
 

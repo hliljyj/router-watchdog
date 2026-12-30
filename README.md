@@ -96,7 +96,7 @@ docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 | `CHECK FAILED - DNS lookup failed` | The plug is online but couldn't look up the name: a DNS fault |
 | `CHECK FAILED - DNS OK, but no ping reply` | The name resolved but nothing answered: not a DNS fault |
 | `DEVICE OFFLINE` | The plug lost contact with the MQTT broker |
-| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself loses power. If the plug reports more than once while the server is down, only the latest report is kept |
+| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself restarts or loses power. If the plug reports more than once while the server is down, only the latest report is kept |
 | `POWER OFF` / `ROUTER RESTARTED` | The router was power-cycled |
 | `RESTART REQUESTED` | Someone used the dashboard button |
 
@@ -200,7 +200,8 @@ Rule2  ON System#Init DO Backlog Power On; RuleTimer1 900 ENDON
        ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
        ON Rules#Timer=3 DO Backlog Power On; RuleTimer1 3840 ENDON
 
-Rule3  ON System#Init DO RuleTimer2 60 ENDON
+Rule3  ON System#Init DO Backlog RuleTimer2 60; RuleTimer4 1728000 ENDON
+       ON Rules#Timer=4 DO Restart 1 ENDON
        ON Rules#Timer=2 DO Backlog RuleTimer2 300; Ping4 google.com ENDON
        ON Ping#google.com#Success==0 DO Add1 1 ENDON
        ON Var1#State>999 DO Var1 0 ENDON
@@ -209,15 +210,17 @@ Rule3  ON System#Init DO RuleTimer2 60 ENDON
 
 - **Rule1** is the dead man's switch. It holds off checks for 2 minutes, starts a 30-second timer and cuts the power. Pausing turns off only this rule.
 - **Rule2** resets the countdown when a ping succeeds, and turns the router back on after 30 seconds. It then allows twice as long before another restart. When the plug starts up, it turns the router on and uses a 15-minute countdown until a check succeeds. That is shorter than the time Tasmota takes to restart itself when it can't join the Wi-Fi, which would otherwise keep resetting the countdown.
-- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects, then starts again from 0. The count also goes back to 0 if it passes 999.
+- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects, then starts again from 0. The count also goes back to 0 if it passes 999. It also restarts the plug itself every 20 days, which leaves the router on (see below).
 
-The rules use all three Tasmota rule slots, `RuleTimer1` to `RuleTimer3`, and `Var1`. They need firmware that includes the `Ping` command.
+The rules use all three Tasmota rule slots, `RuleTimer1` to `RuleTimer4`, and `Var1`. They need firmware that includes the `Ping` command.
 
-### Known Tasmota issue: one extra restart every 49.7 days
+### Why the plug restarts itself every 20 days
 
-Tasmota's clock starts again from 0 after 49.7 days of continuous running. Versions that support expressions in rules (on by default in recent releases) can't set a countdown past that point, so it ends early and the router is restarted once even though nothing is wrong.
+Tasmota's clock starts again from 0 after 49.7 days of continuous running. Versions that support expressions in rules (on by default in recent releases) can't set a countdown past that point, so it would end early and restart the router even though nothing is wrong. Restarting the plug first avoids this.
 
-To check a plug, enter `RuleTimer8 100+20` in its console. If `T8` is about 120, it is affected. `Status 11` shows the uptime. To avoid the restart, pause the watchdog about an hour before the uptime reaches 49 days 17 hours, and resume it once that has passed.
+Only the plug's own computer restarts. The router stays on, checks resume after a minute, and the log shows `DEVICE OFFLINE` and `DEVICE ONLINE` a few seconds apart. The 15-minute start-up countdown applies until a check succeeds, so if the internet happens to be down at that moment, the router may be restarted sooner than usual.
+
+If the plug has already been running for more than 29 days when you click **Initialize Rules**, enter `Restart 1` in its console once. Otherwise one unnecessary router restart can still happen when the clock wraps. `Status 11` shows the uptime.
 
 ## License
 
