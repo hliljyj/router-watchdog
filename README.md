@@ -96,7 +96,7 @@ docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 | `CHECK FAILED - DNS lookup failed` | The plug is online but couldn't look up the name: a DNS fault |
 | `CHECK FAILED - DNS OK, but no ping reply` | The name resolved but nothing answered: not a DNS fault |
 | `DEVICE OFFLINE` | The plug lost contact with the MQTT broker |
-| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself loses power |
+| `PLUG REPORT - N check(s) failed` | Sent when the plug reconnects. Counts all failures since its last report, including any already logged. Lost if the plug itself loses power. If the plug reports more than once while the server is down, only the latest report is kept |
 | `POWER OFF` / `ROUTER RESTARTED` | The router was power-cycled |
 | `RESTART REQUESTED` | Someone used the dashboard button |
 
@@ -202,12 +202,13 @@ Rule2  ON Ping#google.com#Success>0 DO RuleTimer1 1920 ENDON
 Rule3  ON System#Init DO RuleTimer2 60 ENDON
        ON Rules#Timer=2 DO Backlog RuleTimer2 300; Ping4 google.com ENDON
        ON Ping#google.com#Success==0 DO Add1 1 ENDON
-       ON Mqtt#Connected DO Publish2 stat/%topic%/WATCHDOG %var1% ENDON
+       ON Var1#State>999 DO Var1 0 ENDON
+       ON Mqtt#Connected DO Backlog Publish2 stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON
 ```
 
 - **Rule1** is the dead man's switch. It holds off checks for 2 minutes and waits 10 seconds before cutting power, because any other command would cancel the 30-second delay. After a restart it allows twice as long before trying again.
 - **Rule2** resets the countdown when a ping succeeds.
-- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects. The monitor then subtracts what it has logged.
+- **Rule3** pings every 5 minutes, counts failures in `Var1`, and reports the count when the plug reconnects, then starts again from 0. The count also goes back to 0 if it passes 999.
 
 The rules use all three Tasmota rule slots, `RuleTimer1`, `RuleTimer2` and `Var1`. They need firmware that includes the `Ping` command.
 

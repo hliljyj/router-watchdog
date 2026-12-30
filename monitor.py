@@ -105,9 +105,7 @@ class PowerMonitor:
             return  # empty: no failures since the plug started, or we just cleared it
         if count > 0:
             logger.warning(f"PLUG REPORT - {count} check(s) failed since its last report", extra=FAILURE)
-            # Acknowledge: take off what we logged, keeping any newer failures, and
-            # clear the retained report so it isn't logged again
-            client.publish(f"cmnd/{self.device_topic}/Sub1", str(count))
+            # Clear the retained report so it isn't logged again
             client.publish(f"stat/{self.device_topic}/WATCHDOG", None, retain=True)
 
     def _parse_power_state(self, topic: str, payload: str) -> str | None:

@@ -81,13 +81,14 @@ def build_rules(timer: int) -> dict:
         # A successful ping resets the countdown
         "Rule2": f"ON Ping#{PING_HOST}#Success>0 DO RuleTimer1 {timer} ENDON",
         # Ping regularly, count failures, and report the count on reconnecting.
-        # The report is retained, and the monitor subtracts what it has logged,
-        # so a count isn't lost if the monitor is away when it is sent.
+        # The report is retained, so the monitor still gets the latest one if it was
+        # away. The plug clears its own count, and caps it in case it never reconnects.
         "Rule3": (
             "ON System#Init DO RuleTimer2 60 ENDON "
             f"ON Rules#Timer=2 DO Backlog RuleTimer2 {CHECK_SECONDS}; Ping4 {PING_HOST} ENDON "
             f"ON Ping#{PING_HOST}#Success==0 DO Add1 1 ENDON "
-            "ON Mqtt#Connected DO Publish2 stat/%topic%/WATCHDOG %var1% ENDON"
+            "ON Var1#State>999 DO Var1 0 ENDON "
+            "ON Mqtt#Connected DO Backlog Publish2 stat/%topic%/WATCHDOG %var1%; Var1 0 ENDON"
         ),
     }
 
