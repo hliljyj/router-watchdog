@@ -52,7 +52,10 @@ USERNAME=your_mqtt_user
 PASSWORD=your_mqtt_password
 DEVICE_TOPIC=tasmota_XXXXXX
 TIMER_SECONDS=1920
+DASHBOARD_PASSWORD=
 ```
+
+Set `DASHBOARD_PASSWORD` to a long password of your own. It is asked for each time you use a dashboard button. If it is empty, the buttons are refused. Use letters and numbers only, as Docker can treat characters such as `$` and `#` specially. To change it, edit `.env` and recreate the container.
 
 ### 2. Start
 
@@ -62,7 +65,7 @@ docker compose up -d --build
 
 ### 3. Program the Plug
 
-Open the dashboard on port 5000 and click **Initialize Rules**, or run:
+Open the dashboard at `http://localhost:5000` and click **Initialize Rules**. The port only accepts connections from the machine running Docker, so on a remote server use an SSH tunnel or an HTTPS proxy. Or run:
 
 ```bash
 docker compose exec router-watchdog python3 seed_rule.py
@@ -72,7 +75,7 @@ Do this once, and again whenever an update changes the rules or you change `TIME
 
 > **Upgrading from a version that used cron:** do this straight after deploying. The server no longer sends pings, so until the new rules are on the plug nothing resets its countdown and it will restart the router.
 
-> **Security:** the dashboard has no login. Don't expose port 5000 to the internet without something in front of it that restricts access.
+> **Security:** the password protects the buttons, but anyone who can open the dashboard can read the logs, and the password is sent unencrypted unless you put HTTPS in front. Don't expose port 5000 to the internet without something in front of it that restricts access.
 
 ## Dashboard
 
@@ -82,6 +85,8 @@ Do this once, and again whenever an update changes the rules or you change `TIME
 | Check Now | Runs one check and shows the result |
 | Restart Router | Power-cycles the router. Other actions are refused until the power is cut |
 | Watchdog | Shows whether the plug is armed and its checks are running. Click to pause or resume |
+
+These buttons ask for the password every time. **Refresh Logs** doesn't, as it changes nothing.
 
 While paused, checks are still logged but the router is never restarted.
 
@@ -101,6 +106,8 @@ docker compose exec router-watchdog tail -n 50 /var/log/router-watchdog.log
 | `RESTART REQUESTED` | Someone used the dashboard button |
 
 Failed checks, recoveries and restarts are also kept in `failed-checks.log`, shown in the dashboard's **Failed Checks** panel (latest 500 lines). Routine messages don't go there, so old failures aren't pushed out.
+
+Both logs start a new file at 1 MB and keep the last 5 old ones (`.1` to `.5`), so each uses about 6 MB at most.
 
 Successful checks aren't logged, apart from the first one and any that follow a failure.
 

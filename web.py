@@ -6,6 +6,7 @@ Simple dashboard to view logs and trigger actions.
 """
 
 import functools
+import hmac
 import subprocess
 import sys
 import threading
@@ -22,6 +23,8 @@ from seed_rule import seed_rules
 config = load_config()
 
 app = Flask(__name__)
+# Actions only send a password and a short word, so refuse anything much bigger
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024
 
 LOG_FILE = config["log_file"]
 FAILURES_FILE = config["failures_file"]
@@ -38,6 +41,12 @@ CUT_WAIT_SECONDS = 10
 # a successful check or a new countdown would cancel it
 action_lock = threading.Lock()
 blocked_until = 0.0
+
+# Passwords are checked one at a time, so guesses can't be sped up by sending many
+password_lock = threading.Lock()
+WRONG_PASSWORD_SECONDS = 1
+# Give up after this long, so an action can't run long after it was requested
+PASSWORD_WAIT_SECONDS = 3
 
 HTML = """
 <!DOCTYPE html>
@@ -73,6 +82,17 @@ HTML = """
     max-height: 70vh; font-size: 12px; line-height: 1.5; white-space: pre-wrap;
     word-wrap: break-word;
   }
+  dialog {
+    margin: auto; padding: 20px; border: 1px solid #00d4ff; border-radius: 4px;
+    background: #1a1a2e; color: #e0e0e0; width: 320px; max-width: 90vw;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+  dialog label { display: block; margin: 12px 0 6px; }
+  dialog input {
+    width: 100%; padding: 10px; border: 1px solid #533483; border-radius: 4px;
+    background: #0f0f23; color: #e0e0e0; font-family: monospace; font-size: 14px;
+  }
+  dialog .actions { margin: 16px 0 0; }
 </style>
 </head>
 <body>
@@ -80,10 +100,21 @@ HTML = """
   <div class="actions">
     <button class="btn-seed" onclick="run('seed')">Initialize Rules</button>
     <button class="btn-reset" onclick="run('ping')">Check Now</button>
-    <button class="btn-restart" onclick="if(confirm('Restart the router?'))run('restart')">Restart Router</button>
+    <button class="btn-restart" onclick="run('restart')">Restart Router</button>
     <button id="btn-watchdog" class="btn-watchdog off" onclick="toggleWatchdog()" disabled>Watchdog: ...</button>
     <button class="btn-refresh" onclick="refreshLogs()">Refresh Logs</button>
   </div>
+  <dialog id="password-dialog" aria-labelledby="password-title">
+    <form method="dialog">
+      <strong id="password-title"></strong>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required autofocus>
+      <div class="actions">
+        <button class="btn-watchdog" value="ok">Confirm</button>
+        <button class="btn-watchdog off" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+      </div>
+    </form>
+  </dialog>
   <div id="status" class="status"></div>
   <div class="logs">
     <div class="log-panel">
@@ -102,12 +133,47 @@ HTML = """
     el.className = 'status ' + cls;
   }
 
+  // Show the password popup. Returns the password, or null if cancelled
+  function askPassword(title) {
+    const dialog = document.getElementById('password-dialog');
+    const input = document.getElementById('password');
+    document.getElementById('password-title').textContent = title;
+    input.value = '';
+    dialog.returnValue = '';
+    return new Promise(resolve => {
+      dialog.addEventListener('close', () => {
+        const password = input.value;
+        input.value = '';
+        resolve(dialog.returnValue === 'ok' ? password : null);
+      }, { once: true });
+      dialog.showModal();
+    });
+  }
+
+  function post(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  const titles = {
+    seed: 'Initialize the rules?',
+    ping: 'Run a check now?',
+    restart: 'Restart the router?',
+    pause: 'Pause the watchdog?',
+    resume: 'Resume the watchdog?',
+  };
+
   async function run(action) {
+    const password = await askPassword(titles[action]);
+    if (password === null) return;
     const btns = document.querySelectorAll('button');
     btns.forEach(b => b.disabled = true);
     setStatus('Running...', 'running');
     try {
-      const res = await fetch('/api/' + action, { method: 'POST' });
+      const res = await post('/api/' + action, { password });
       const data = await res.json();
       setStatus(data.message, data.success ? 'success' : 'error');
       refreshLogs();
@@ -168,15 +234,13 @@ HTML = """
   async function toggleWatchdog() {
     const action = { armed: 'pause', setup: 'pause', paused: 'resume' }[watchdogState];
     if (!action) return updateWatchdog();
+    const password = await askPassword(titles[action]);
+    if (password === null) return;
     const btns = document.querySelectorAll('button');
     btns.forEach(b => b.disabled = true);
     setStatus('Waiting for the plug to confirm...', 'running');
     try {
-      const res = await fetch('/api/watchdog', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
-      });
+      const res = await post('/api/watchdog', { action, password });
       const data = await res.json();
       setStatus(data.message, data.success ? 'success' : 'error');
       refreshLogs();
@@ -201,6 +265,38 @@ def log_action(message: str) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
     with open(LOG_FILE, "a") as f:
         f.write(f"{stamp} [INFO] {message}\n")
+
+
+def json_body() -> dict:
+    """The request's JSON object, or an empty one if it didn't send any."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+@app.before_request
+def require_password():
+    """Refuse every action without the password. Viewing doesn't need it.
+
+    Only JSON requests are read, which browsers don't let other websites send here.
+    """
+    if request.method != "POST" or request.url_rule is None:
+        return None
+    expected = config["dashboard_password"]
+    if not expected:
+        return jsonify(success=False, message="Set DASHBOARD_PASSWORD in .env to use the dashboard buttons."), 503
+    given = json_body().get("password")
+    if not isinstance(given, str) or not given:
+        # Not a guess, so refuse it without making real attempts wait
+        return jsonify(success=False, message="Password required"), 401
+    if not password_lock.acquire(timeout=PASSWORD_WAIT_SECONDS):
+        return jsonify(success=False, message="Too many password attempts. Nothing was done. Try again shortly."), 429
+    try:
+        if hmac.compare_digest(given.encode("utf-8", "replace"), expected.encode("utf-8", "replace")):
+            return None
+        time.sleep(WRONG_PASSWORD_SECONDS)
+    finally:
+        password_lock.release()
+    return jsonify(success=False, message="Wrong password"), 401
 
 
 def exclusive(view):
@@ -264,7 +360,7 @@ def index():
 
 @app.route("/api/logs")
 def logs():
-    def read_log(path, tail=200):
+    def read_log(path, tail):
         try:
             with open(path) as f:
                 lines = f.readlines()
@@ -272,12 +368,12 @@ def logs():
         except FileNotFoundError:
             return ""
 
-    # Include the previous file so the panel isn't empty just after rotation
-    failures = read_log(FAILURES_FILE + ".1", 500) + read_log(FAILURES_FILE, 500)
-    return jsonify(
-        monitor=read_log(LOG_FILE),
-        failures="".join(failures.splitlines(keepends=True)[-500:]),
-    )
+    def read_latest(path, tail):
+        # Include the previous file so the panel isn't empty just after rotation
+        text = read_log(path + ".1", tail) + read_log(path, tail)
+        return "".join(text.splitlines(keepends=True)[-tail:])
+
+    return jsonify(monitor=read_latest(LOG_FILE, 200), failures=read_latest(FAILURES_FILE, 500))
 
 
 @app.route("/api/seed", methods=["POST"])
@@ -304,7 +400,7 @@ def watchdog_status():
 @app.route("/api/watchdog", methods=["POST"])
 @exclusive
 def watchdog_set():
-    action = (request.get_json(silent=True) or {}).get("action")
+    action = json_body().get("action")
     try:
         if action == "pause":
             send_commands(config, [set_rule_enabled("Rule1", False)])

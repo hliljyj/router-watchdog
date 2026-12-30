@@ -15,21 +15,23 @@ from config import load_config, create_mqtt_client, parse_ping
 
 config = load_config()
 
-# Setup logging
+# Setup logging. Each log is kept to about 6 MB: the current file and 5 older ones.
+# The dashboard also adds lines to the main log, but only this process rotates it.
+ROTATION = {"maxBytes": 1_000_000, "backupCount": 5}
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(config["log_file"]),
+        RotatingFileHandler(config["log_file"], **ROTATION),
         logging.StreamHandler(),
     ],
 )
 logger = logging.getLogger(__name__)
 
 # Failed checks and what followed also go to their own file, so routine
-# messages never push them out. Holds years of normal use (about 6 MB at most).
+# messages never push them out. Holds years of normal use.
 FAILURE = {"failure": True}
-failures = RotatingFileHandler(config["failures_file"], maxBytes=1_000_000, backupCount=5)
+failures = RotatingFileHandler(config["failures_file"], **ROTATION)
 failures.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 failures.addFilter(lambda record: getattr(record, "failure", False))
 logging.getLogger().addHandler(failures)

@@ -55,6 +55,7 @@ def load_config():
         "password": os.environ["PASSWORD"],
         "device_topic": os.environ["DEVICE_TOPIC"],
         "timer_seconds": int(os.environ.get("TIMER_SECONDS", "1920")),
+        "dashboard_password": os.environ.get("DASHBOARD_PASSWORD", ""),
         "log_file": log_file,
         "failures_file": os.path.join(os.path.dirname(log_file), "failed-checks.log"),
     }
